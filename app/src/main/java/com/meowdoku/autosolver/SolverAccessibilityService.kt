@@ -10,10 +10,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Display
 import android.view.Gravity
@@ -50,6 +52,18 @@ class SolverAccessibilityService : AccessibilityService() {
     private val worker = Executors.newSingleThreadExecutor()
     @Volatile private var busy = false
 
+    // автоподгонка сетки
+    private var scanning = false
+    private var lastShotAt = 0L
+    private var boardFound = false
+    private var lastRegions = ""
+    private val autoScan = object : Runnable {
+        override fun run() {
+            scanBoard()
+            mainHandler.postDelayed(this, 1500L)
+        }
+    }
+
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         mainHandler.post { refreshChips() }
     }
@@ -61,6 +75,75 @@ class SolverAccessibilityService : AccessibilityService() {
         showGrid = Prefs.grid(this)
         setupOverlays()
         refreshChips()
+        mainHandler.post(autoScan)
+    }
+
+    // ---------- автоподгонка сетки ----------
+
+    /** Находит поле на экране и переставляет сетку. На время снимка сетка на миг скрывается. */
+    private fun scanBoard() {
+        val overlay = boardOverlay ?: return
+        if (busy || scanning || isStealthMode || !showGrid || overlay.width == 0) return
+        scanning = true
+        val forced = forcedN
+
+        // панель управления не скрываем (чтобы не мигала), а закрашиваем на снимке
+        val panel = Rect()
+        controlPanel?.let {
+            val p = IntArray(2)
+            it.getLocationOnScreen(p)
+            panel.set(p[0], p[1], p[0] + it.width, p[1] + it.height)
+        }
+
+        overlay.visibility = View.INVISIBLE
+        mainHandler.postDelayed({
+            lastShotAt = SystemClock.uptimeMillis()
+            shoot { bmp ->
+                mainHandler.post { if (!isStealthMode && !busy) overlay.visibility = View.VISIBLE }
+                var found: Analysis? = null
+                if (bmp != null) {
+                    try {
+                        val w = bmp.width
+                        val h = bmp.height
+                        val px = IntArray(w * h)
+                        bmp.getPixels(px, 0, w, 0, 0, w, h)
+                        if (panel.intersect(0, 0, w, h)) {
+                            val bg = Vision.estimateBg(px, w, h)
+                            for (y in panel.top until panel.bottom) px.fill(bg, y * w + panel.left, y * w + panel.right)
+                        }
+                        found = Vision.analyze(px, w, h, null, forced).takeIf { it.solution != null }
+                    } catch (_: Exception) {
+                    }
+                    bmp.recycle()
+                }
+                mainHandler.post {
+                    scanning = false
+                    // пока снимали, могли нажать «Решить» — тогда этот результат не нужен
+                    if (bmp != null && !busy) showBoard(found)
+                }
+            }
+        }, 90L)
+    }
+
+    private fun showBoard(a: Analysis?) {
+        val overlay = boardOverlay ?: return
+        boardFound = a != null
+        if (a != null) {
+            val regions = a.regions.joinToString(";") { it.joinToString(",") }
+            if (regions != lastRegions) overlay.solvedCats = emptyList() // другое поле
+            lastRegions = regions
+            placeBoard(a)
+        }
+        overlay.invalidate()
+    }
+
+    /** Координаты снимка = координаты экрана; переводим их в координаты окна с сеткой (учёт выреза). */
+    private fun placeBoard(a: Analysis) {
+        val overlay = boardOverlay ?: return
+        val loc = IntArray(2)
+        overlay.getLocationOnScreen(loc)
+        overlay.boardRect.set(a.left - loc[0], a.top - loc[1], a.right - loc[0], a.bottom - loc[1])
+        currentDisplayGridSize = a.n
     }
 
     // ---------- оформление ----------
@@ -294,10 +377,15 @@ class SolverAccessibilityService : AccessibilityService() {
     private fun captureAndSolveBot() {
         if (busy) return
         val overlay = boardOverlay ?: return
+        // дождаться конца фонового снимка: система не даёт делать скриншоты слишком часто
+        if (scanning || SystemClock.uptimeMillis() - lastShotAt < 400L) {
+            mainHandler.postDelayed({ captureAndSolveBot() }, 150L)
+            return
+        }
         busy = true
-        val viewW = if (overlay.width > 0) overlay.width.toFloat() else resources.displayMetrics.widthPixels.toFloat()
-        val viewH = if (overlay.height > 0) overlay.height.toFloat() else resources.displayMetrics.heightPixels.toFloat()
-        val rect = RectF(overlay.boardRect)
+        val loc = IntArray(2)
+        overlay.getLocationOnScreen(loc)
+        val rect = RectF(overlay.boardRect).apply { offset(loc[0].toFloat(), loc[1].toFloat()) }
         val forced = forcedN
         val tapsPerCat = Prefs.taps(this)
         setStatus("📸 Смотрю на поле…")
@@ -317,9 +405,7 @@ class SolverAccessibilityService : AccessibilityService() {
                 val px = IntArray(w * h)
                 bmp.getPixels(px, 0, w, 0, 0, w, h)
 
-                val scaleX = w / viewW
-                val scaleY = h / viewH
-                val fallback = floatArrayOf(rect.left * scaleX, rect.top * scaleY, rect.right * scaleX, rect.bottom * scaleY)
+                val fallback = floatArrayOf(rect.left, rect.top, rect.right, rect.bottom)
 
                 val analysis = try {
                     Vision.analyze(px, w, h, fallback, forced)
@@ -338,9 +424,9 @@ class SolverAccessibilityService : AccessibilityService() {
                 if (solution == null) {
                     mainHandler.post {
                         boardOverlay?.let {
-                            it.boardRect.set(analysis.left / scaleX, analysis.top / scaleY, analysis.right / scaleX, analysis.bottom / scaleY)
+                            placeBoard(analysis)
+                            boardFound = true
                             it.solvedCats = emptyList()
-                            currentDisplayGridSize = analysis.n
                             it.invalidate()
                         }
                         statusText?.text = "⚠️ Не распознал поле (N=${analysis.n}). Выбери N кнопкой и повтори"
@@ -349,22 +435,22 @@ class SolverAccessibilityService : AccessibilityService() {
                     return@shoot
                 }
 
-                // координаты скриншота -> координаты экрана для жестов
-                val k = resources.displayMetrics.widthPixels.toFloat() / w
+                // координаты скриншота и жестов совпадают
                 val cell = (analysis.right - analysis.left) / analysis.n
                 val toTap = solution.filter { !analysis.existing.contains(it) }
                 val taps = ArrayList<Tap>()
                 for ((r, c) in toTap) {
-                    val x = (analysis.left + (c + 0.5f) * cell) * k
-                    val y = (analysis.top + (r + 0.5f) * cell) * k
+                    val x = (analysis.left + (c + 0.5f) * cell)
+                    val y = (analysis.top + (r + 0.5f) * cell)
                     for (i in 0 until tapsPerCat) taps.add(Tap(x, y, if (i < tapsPerCat - 1) 90L else 30L))
                 }
 
                 mainHandler.post {
                     boardOverlay?.let {
-                        it.boardRect.set(analysis.left / scaleX, analysis.top / scaleY, analysis.right / scaleX, analysis.bottom / scaleY)
+                        placeBoard(analysis)
+                        boardFound = true
+                        lastRegions = analysis.regions.joinToString(";") { it.joinToString(",") }
                         it.solvedCats = solution
-                        currentDisplayGridSize = analysis.n
                         it.invalidate()
                     }
                     statusText?.text = "✅ Решил ${analysis.n}×${analysis.n} за $ms мс · ставлю ${toTap.size} котов" +
@@ -433,6 +519,7 @@ class SolverAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
         try { Prefs.get(this).unregisterOnSharedPreferenceChangeListener(prefsListener) } catch (_: Exception) {}
         try {
             boardOverlay?.let { windowManager?.removeView(it) }
@@ -473,7 +560,7 @@ class SolverAccessibilityService : AccessibilityService() {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (isStealthMode) return
+            if (isStealthMode || !boardFound) return
             val n = currentDisplayGridSize.coerceIn(Vision.MIN_N, Vision.MAX_N)
             val cellW = boardRect.width() / n.toFloat()
             val cellH = boardRect.height() / n.toFloat()

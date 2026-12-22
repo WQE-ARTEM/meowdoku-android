@@ -49,7 +49,7 @@ object Vision {
         sb.append("кандидатов поля: ${cands.size}${if (cands.isEmpty()) " (берём запасное)" else ""}\n")
 
         // все окна по убыванию лучшей оценки сетки; каждое проверяем полным разбором
-        val geos = boxes.map { makeGeo(px, w, h, it) }
+        val geos = boxes.map { makeGeo(px, w, h, trimFrame(px, w, h, it)) }
             .map { g -> val sc = scoresFor(g); Triple(g, sc, if (forcedN in MIN_N..MAX_N) sc.getValue(forcedN) else sc.values.max()) }
             .sortedByDescending { it.third }
 
@@ -113,7 +113,7 @@ object Vision {
 
     // ---------- фон и поле ----------
 
-    private fun estimateBg(px: IntArray, w: Int, h: Int): Int {
+    fun estimateBg(px: IntArray, w: Int, h: Int): Int {
         val hist = HashMap<Int, IntArray>()
         val ya = (h * 0.20).toInt(); val yb = (h * 0.85).toInt()
         val strips = intArrayOf(2, max(3, (w * 0.012).toInt()), w - 3, w - max(4, (w * 0.012).toInt()))
@@ -218,6 +218,74 @@ object Vision {
         return good + extra
     }
 
+    /**
+     * Обрезает рамку игрового поля: берём цвет подложки чуть внутри края найденной области
+     * и ищем, где внутри неё реально начинаются и кончаются клетки.
+     * Если рамки нет, возвращает исходную область.
+     */
+    private fun trimFrame(px: IntArray, w: Int, h: Int, box: FloatArray): FloatArray {
+        val l = box[0].toInt().coerceIn(0, w - 1)
+        val t = box[1].toInt().coerceIn(0, h - 1)
+        val bw = min((box[2] - box[0]).toInt(), w - l)
+        val bh = min((box[3] - box[1]).toInt(), h - t)
+        val s = min(bw, bh)
+        if (s < 100) return box
+
+        val hist = HashMap<Int, Int>()
+        for (q in floatArrayOf(0.030f, 0.035f)) {
+            val o = (s * q).toInt()
+            var i = s / 10
+            while (i < s * 9 / 10) {
+                for (p in intArrayOf(
+                    px[(t + i) * w + l + o], px[(t + i) * w + l + bw - 1 - o],
+                    px[(t + o) * w + l + i], px[(t + bh - 1 - o) * w + l + i]
+                )) {
+                    val key = p and 0xF8F8F8
+                    hist[key] = (hist[key] ?: 0) + 1
+                }
+                i += 3
+            }
+        }
+        val panel = (hist.maxByOrNull { it.value }?.key ?: return box) or 0x040404
+
+        // [начало, конец) области клеток по одной оси
+        fun extent(vertical: Boolean): IntArray? {
+            val from = if (vertical) t else l
+            val len = if (vertical) bh else bw
+            val cross = if (vertical) l else t
+            val crossLen = if (vertical) bw else bh
+            var start = -1
+            var first = -1
+            var last = -1
+            for (a in from..from + len) {
+                var on = false
+                if (a < from + len) {
+                    var cnt = 0; var tot = 0
+                    var b = cross + crossLen / 10
+                    while (b < cross + crossLen * 9 / 10) {
+                        val p = if (vertical) px[a * w + b] else px[b * w + a]
+                        tot++; if (dist(p, panel) > 40) cnt++
+                        b += 3
+                    }
+                    on = cnt * 2 > tot
+                }
+                if (on && start < 0) start = a
+                if (!on && start >= 0) {
+                    if (a - start > s * 0.04f) { if (first < 0) first = start; last = a }
+                    start = -1
+                }
+            }
+            return if (first < 0) null else intArrayOf(first, last)
+        }
+
+        val x = extent(false) ?: return box
+        val y = extent(true) ?: return box
+        val nw = x[1] - x[0]
+        val nh = y[1] - y[0]
+        if (abs(nw - nh) > s * 0.02f || nw < s * 0.82f) return box
+        return floatArrayOf(x[0].toFloat(), y[0].toFloat(), x[1].toFloat(), y[1].toFloat())
+    }
+
     // ---------- размер N по периодичности границ ----------
 
     private fun profileX(px: IntArray, w: Int, xa: Int, xb: Int, ya: Int, yb: Int): FloatArray {
@@ -289,7 +357,7 @@ object Vision {
                 val y = (top + (r + o[1]) * cell).toInt().coerceIn(0, h - 1)
                 val p = px[y * w + x]
                 if (dist(p, bg) <= 24) continue
-                if (lightBg && catLike(p)) continue
+                if (catLike(p)) continue
                 rs[k] = red(p); gs[k] = grn(p); bs[k] = blu(p); k++
             }
             if (k == 0) {
@@ -396,7 +464,6 @@ object Vision {
         lightBg: Boolean, grid: Array<IntArray>?
     ): List<Pair<Int, Int>> {
         val cats = ArrayList<Pair<Int, Int>>()
-        if (!lightBg) return cats
         val cell = side / n
         for (r in 0 until n) for (c in 0 until n) {
             val x1 = (left + (c + 0.25f) * cell).toInt().coerceIn(0, w - 1)

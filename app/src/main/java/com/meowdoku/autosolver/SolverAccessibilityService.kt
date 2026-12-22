@@ -3,6 +3,7 @@ package com.meowdoku.autosolver
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -10,42 +11,94 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Display
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 
 class SolverAccessibilityService : AccessibilityService() {
 
+    private class Tap(val x: Float, val y: Float, val gapAfterMs: Long)
+
     private var windowManager: WindowManager? = null
     private var controlPanel: LinearLayout? = null
+    private var panelParams: WindowManager.LayoutParams? = null
     private var boardOverlay: BoardOverlayView? = null
     private var stealthButton: View? = null
 
     private var statusText: TextView? = null
-    private var nButton: Button? = null
+    private var nChip: TextView? = null
+    private var tapsChip: TextView? = null
+    private var gridChip: TextView? = null
+
     private var forcedN = 0 // 0 = автоопределение
+    private var showGrid = true
     private var currentDisplayGridSize = 9
     private var isStealthMode = false
-    private var activeMode = "bot" // "bot" или "ai"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     @Volatile private var busy = false
 
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        mainHandler.post { refreshChips() }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        Prefs.get(this).registerOnSharedPreferenceChangeListener(prefsListener)
+        showGrid = Prefs.grid(this)
         setupOverlays()
+        refreshChips()
+    }
+
+    // ---------- оформление ----------
+
+    private fun chip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 12f
+        gravity = Gravity.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Ui.TEXT)
+        maxLines = 1
+        val h = Ui.dp(this@SolverAccessibilityService, 6)
+        val v = Ui.dp(this@SolverAccessibilityService, 10)
+        setPadding(h, v, h, v)
+        background = Ui.round(this@SolverAccessibilityService, Ui.CARD2, 12f, Ui.STROKE, 1f)
+        layoutParams = Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            val m = Ui.dp(this@SolverAccessibilityService, 3)
+            setMargins(m, 0, m, 0)
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun styleChip(tv: TextView?, on: Boolean) {
+        tv ?: return
+        tv.background = if (on) Ui.round(this, 0x338B5CF6, 12f, Ui.VIOLET, 1.5f)
+        else Ui.round(this, Ui.CARD2, 12f, Ui.STROKE, 1f)
+        tv.setTextColor(if (on) Ui.TEXT else Ui.MUTED)
+    }
+
+    private fun refreshChips() {
+        showGrid = Prefs.grid(this)
+        nChip?.text = if (forcedN == 0) "N авто" else "N ${forcedN}×$forcedN"
+        styleChip(nChip, forcedN != 0)
+        tapsChip?.text = "👆 ×${Prefs.taps(this)}"
+        styleChip(tapsChip, Prefs.taps(this) > 1)
+        gridChip?.text = if (showGrid) "▦ Сетка" else "▢ Сетка"
+        styleChip(gridChip, showGrid)
+        boardOverlay?.invalidate()
     }
 
     private fun setupOverlays() {
@@ -73,88 +126,92 @@ class SolverAccessibilityService : AccessibilityService() {
         )
         windowManager?.addView(boardOverlay, boardParams)
 
-        val panelParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+        val panelW = screenW - Ui.dp(this, 24)
+        val lp = WindowManager.LayoutParams(
+            panelW,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 30
+            y = Ui.dp(this@SolverAccessibilityService, 28)
+        }
+        panelParams = lp
+
+        // заголовок: название + «ручка» для перетаскивания панели по вертикали
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, Ui.dp(this@SolverAccessibilityService, 4))
+            addView(Ui.text(this@SolverAccessibilityService, "🐱 Meowdoku", 15f, Ui.TEXT, true), Ui.lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.text(this@SolverAccessibilityService, "⠿ тяни", 11f, Ui.MUTED))
+        }
+        var downY = 0f
+        var startY = 0
+        header.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { downY = e.rawY; startY = lp.y }
+                MotionEvent.ACTION_MOVE -> {
+                    lp.y = (startY + (e.rawY - downY).toInt()).coerceIn(0, screenH - Ui.dp(this, 120))
+                    try { windowManager?.updateViewLayout(controlPanel, lp) } catch (_: Exception) {}
+                }
+            }
+            true
+        }
+
+        statusText = Ui.text(this, "Готов. Открой поле и жми «Решить»", 12f, Ui.MUTED).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, Ui.dp(this@SolverAccessibilityService, 8))
+        }
+
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            val nc = chip("N авто") { cycleN() }
+            nc.setOnLongClickListener { forcedN = 0; refreshChips(); setStatus("Размер поля: определять автоматически"); true }
+            nChip = nc
+            val tc = chip("👆 ×1") {
+                val next = if (Prefs.taps(this@SolverAccessibilityService) >= 3) 1 else Prefs.taps(this@SolverAccessibilityService) + 1
+                Prefs.setTaps(this@SolverAccessibilityService, next)
+                refreshChips()
+                setStatus("Тапов на одного кота: $next")
+            }
+            tapsChip = tc
+            val gc = chip("▦ Сетка") {
+                Prefs.setGrid(this@SolverAccessibilityService, !Prefs.grid(this@SolverAccessibilityService))
+                refreshChips()
+            }
+            gridChip = gc
+            val sc = chip("👻") { enterStealthMode() }
+            val cc = chip("✕") { disableSelf() }
+            addView(nc); addView(tc); addView(gc); addView(sc); addView(cc)
+        }
+
+        val solveBtn = TextView(this).apply {
+            text = "⚡  РЕШИТЬ"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = Ui.gradient(this@SolverAccessibilityService, Ui.VIOLET, Ui.PINK, 14f)
+            layoutParams = Ui.lp(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this@SolverAccessibilityService, 48)).apply {
+                topMargin = Ui.dp(this@SolverAccessibilityService, 10)
+            }
+            setOnClickListener { captureAndSolveBot() }
         }
 
         controlPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(245, 18, 18, 26))
-            setPadding(12, 10, 12, 10)
-
-            statusText = TextView(context).apply {
-                text = "Режим: 🤖 Бот Meowdoku"
-                setTextColor(Color.WHITE)
-                textSize = 11f
-                setPadding(8, 2, 8, 4)
-            }
-
-            val bottomRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, 4, 0, 0)
-            }
-
-            fun smallButton(label: String, color: Int, onClick: () -> Unit): Button = Button(context).apply {
-                text = label
-                textSize = 12f
-                minWidth = 0
-                minimumWidth = 0
-                setPadding(6, 0, 6, 0)
-                setBackgroundColor(color)
-                setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { onClick() }
-            }
-
-            val botTabBtn = smallButton("🤖 Бот", Color.rgb(22, 163, 74)) {
-                activeMode = "bot"
-                statusText?.text = "Режим: 🤖 Бот Meowdoku"
-            }
-            val aiTabBtn = smallButton("🧠 ИИ", Color.rgb(37, 99, 235)) {
-                activeMode = "ai"
-                statusText?.text = "Режим: 🧠 ИИ-Агент"
-            }
-            val nBtn = smallButton("N:авто", Color.rgb(124, 58, 237)) {
-                forcedN = when {
-                    forcedN == 0 -> 5
-                    forcedN >= Vision.MAX_N -> 0
-                    else -> forcedN + 1
-                }
-                nButton?.text = if (forcedN == 0) "N:авто" else "N:$forcedN"
-                statusText?.text = if (forcedN == 0) "Размер поля: определять автоматически" else "Размер поля задан: ${forcedN}x$forcedN"
-            }
-            nBtn.setOnLongClickListener {
-                forcedN = 0
-                nButton?.text = "N:авто"
-                statusText?.text = "Размер поля: определять автоматически"
-                true
-            }
-            nButton = nBtn
-            val actionBtn = smallButton("⚡ ПУСК", Color.rgb(220, 38, 38)) {
-                if (activeMode == "bot") captureAndSolveBot() else captureAndRunAi()
-            }
-            val stealthBtn = smallButton("👻", Color.rgb(55, 65, 81)) { enterStealthMode() }
-            val closeBtn = smallButton("✕", Color.rgb(100, 100, 100)) { disableSelf() }
-
-            bottomRow.addView(botTabBtn)
-            bottomRow.addView(aiTabBtn)
-            bottomRow.addView(nBtn)
-            bottomRow.addView(actionBtn)
-            bottomRow.addView(stealthBtn)
-            bottomRow.addView(closeBtn)
-
+            val p = Ui.dp(this@SolverAccessibilityService, 14)
+            setPadding(p, p, p, p)
+            background = Ui.round(this@SolverAccessibilityService, 0xF2171724.toInt(), 22f, Ui.STROKE, 1f)
+            addView(header)
             addView(statusText)
-            addView(bottomRow)
+            addView(chipsRow)
+            addView(solveBtn)
         }
-
-        windowManager?.addView(controlPanel, panelParams)
+        windowManager?.addView(controlPanel, lp)
 
         val stealthSize = (110 * density).toInt()
         val stealthParams = WindowManager.LayoutParams(
@@ -174,28 +231,36 @@ class SolverAccessibilityService : AccessibilityService() {
             setBackgroundColor(Color.TRANSPARENT)
             visibility = View.GONE
             isLongClickable = true
-            setOnClickListener {
-                if (activeMode == "bot") captureAndSolveBot() else captureAndRunAi()
-            }
+            setOnClickListener { captureAndSolveBot() }
             setOnLongClickListener {
                 exitStealthMode()
                 true
             }
         }
-
         windowManager?.addView(stealthButton, stealthParams)
     }
 
+    private fun cycleN() {
+        forcedN = when {
+            forcedN == 0 -> 5
+            forcedN >= Vision.MAX_N -> 0
+            else -> forcedN + 1
+        }
+        refreshChips()
+        setStatus(if (forcedN == 0) "Размер поля: определять автоматически" else "Размер поля задан: ${forcedN}×$forcedN")
+    }
+
     // ---------- общее ----------
+
+    private fun setStatus(text: String) {
+        if (Looper.myLooper() == Looper.getMainLooper()) statusText?.text = text
+        else mainHandler.post { statusText?.text = text }
+    }
 
     private fun setUiVisible(visible: Boolean) {
         val v = if (visible) View.VISIBLE else View.INVISIBLE
         boardOverlay?.visibility = if (isStealthMode && visible) View.GONE else v
         controlPanel?.visibility = if (isStealthMode && visible) View.GONE else v
-    }
-
-    private fun status(text: String) {
-        mainHandler.post { statusText?.text = text }
     }
 
     /** Скриншот в фоновом потоке. Колбэк вызывается с мягким ARGB_8888-битмапом или null. */
@@ -224,11 +289,6 @@ class SolverAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun finishRun() {
-        busy = false
-        mainHandler.post { setUiVisible(true) }
-    }
-
     // ---------- бот ----------
 
     private fun captureAndSolveBot() {
@@ -239,13 +299,15 @@ class SolverAccessibilityService : AccessibilityService() {
         val viewH = if (overlay.height > 0) overlay.height.toFloat() else resources.displayMetrics.heightPixels.toFloat()
         val rect = RectF(overlay.boardRect)
         val forced = forcedN
+        val tapsPerCat = Prefs.taps(this)
+        setStatus("📸 Смотрю на поле…")
         setUiVisible(false)
 
         mainHandler.postDelayed({
             shoot { bmp ->
                 mainHandler.post { setUiVisible(true) }
                 if (bmp == null) {
-                    status("⚠️ Не удалось сделать скриншот")
+                    setStatus("⚠️ Не удалось сделать скриншот")
                     busy = false
                     return@shoot
                 }
@@ -264,7 +326,7 @@ class SolverAccessibilityService : AccessibilityService() {
                 } catch (e: Exception) {
                     saveDebug(bmp, "Ошибка анализа: ${e.message}")
                     bmp.recycle()
-                    status("⚠️ Ошибка распознавания (см. last_log.txt)")
+                    setStatus("⚠️ Ошибка распознавания (см. диагностику в приложении)")
                     busy = false
                     return@shoot
                 }
@@ -281,7 +343,7 @@ class SolverAccessibilityService : AccessibilityService() {
                             currentDisplayGridSize = analysis.n
                             it.invalidate()
                         }
-                        statusText?.text = "⚠️ Не распознал поле (N=${analysis.n}). Попробуй выбрать N кнопкой"
+                        statusText?.text = "⚠️ Не распознал поле (N=${analysis.n}). Выбери N кнопкой и повтори"
                     }
                     busy = false
                     return@shoot
@@ -291,8 +353,11 @@ class SolverAccessibilityService : AccessibilityService() {
                 val k = resources.displayMetrics.widthPixels.toFloat() / w
                 val cell = (analysis.right - analysis.left) / analysis.n
                 val toTap = solution.filter { !analysis.existing.contains(it) }
-                val points = toTap.map { (r, c) ->
-                    Pair((analysis.left + (c + 0.5f) * cell) * k, (analysis.top + (r + 0.5f) * cell) * k)
+                val taps = ArrayList<Tap>()
+                for ((r, c) in toTap) {
+                    val x = (analysis.left + (c + 0.5f) * cell) * k
+                    val y = (analysis.top + (r + 0.5f) * cell) * k
+                    for (i in 0 until tapsPerCat) taps.add(Tap(x, y, if (i < tapsPerCat - 1) 90L else 30L))
                 }
 
                 mainHandler.post {
@@ -302,38 +367,39 @@ class SolverAccessibilityService : AccessibilityService() {
                         currentDisplayGridSize = analysis.n
                         it.invalidate()
                     }
-                    statusText?.text = "Бот решил ${analysis.n}x${analysis.n} за $ms мс, ставлю ${points.size} котов"
-                    tapChain(points, 0, 0)
+                    statusText?.text = "✅ Решил ${analysis.n}×${analysis.n} за $ms мс · ставлю ${toTap.size} котов" +
+                        if (tapsPerCat > 1) " (по $tapsPerCat тапа)" else ""
+                    tapChain(taps, 0, 0)
                 }
             }
         }, 90L)
     }
 
     /** Тапы по очереди: следующий — только после завершения предыдущего. */
-    private fun tapChain(points: List<Pair<Float, Float>>, index: Int, retry: Int) {
-        if (index >= points.size) {
-            statusText?.text = "Готово ✅"
+    private fun tapChain(taps: List<Tap>, index: Int, retry: Int) {
+        if (index >= taps.size) {
+            statusText?.text = "🎉 Готово! Жми ещё раз на новом поле"
             busy = false
             return
         }
-        val (x, y) = points[index]
-        val path = Path().apply { moveTo(x, y) }
+        val t = taps[index]
+        val path = Path().apply { moveTo(t.x, t.y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 35L))
             .build()
         val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                mainHandler.postDelayed({ tapChain(points, index + 1, 0) }, 30L)
+                mainHandler.postDelayed({ tapChain(taps, index + 1, 0) }, t.gapAfterMs)
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
-                if (retry < 2) mainHandler.postDelayed({ tapChain(points, index, retry + 1) }, 80L)
-                else mainHandler.postDelayed({ tapChain(points, index + 1, 0) }, 30L)
+                if (retry < 2) mainHandler.postDelayed({ tapChain(taps, index, retry + 1) }, 80L)
+                else mainHandler.postDelayed({ tapChain(taps, index + 1, 0) }, t.gapAfterMs)
             }
         }, null)
         if (!accepted) {
-            if (retry < 2) mainHandler.postDelayed({ tapChain(points, index, retry + 1) }, 100L)
-            else mainHandler.postDelayed({ tapChain(points, index + 1, 0) }, 30L)
+            if (retry < 2) mainHandler.postDelayed({ tapChain(taps, index, retry + 1) }, 100L)
+            else mainHandler.postDelayed({ tapChain(taps, index + 1, 0) }, t.gapAfterMs)
         }
     }
 
@@ -344,45 +410,6 @@ class SolverAccessibilityService : AccessibilityService() {
             File(dir, "last_shot.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
         } catch (_: Exception) {
         }
-    }
-
-    // ---------- ИИ-режим ----------
-
-    private fun captureAndRunAi() {
-        if (busy) return
-        val apiKey = EmbeddedAiBrain.getApiKey(this)
-        if (apiKey.isBlank()) {
-            statusText?.text = "⚠️ Введите ключ в приложении!"
-            Toast.makeText(this, "Укажите API ключ в главном меню приложения", Toast.LENGTH_LONG).show()
-            return
-        }
-        busy = true
-        statusText?.text = "🧠 ИИ думает..."
-        setUiVisible(false)
-        mainHandler.postDelayed({
-            shoot { bmp ->
-                mainHandler.post { setUiVisible(true) }
-                if (bmp == null) {
-                    status("⚠️ Не удалось сделать скриншот")
-                    busy = false
-                    return@shoot
-                }
-                val actions = EmbeddedAiBrain.analyzeAndGetAction(this@SolverAccessibilityService, bmp)
-                bmp.recycle()
-                if (actions.isEmpty()) {
-                    status("ИИ не нашел действий")
-                    busy = false
-                    return@shoot
-                }
-                val screenW = resources.displayMetrics.widthPixels.toFloat()
-                val screenH = resources.displayMetrics.heightPixels.toFloat()
-                val points = actions.map { Pair(it.x * screenW, it.y * screenH) }
-                mainHandler.post {
-                    statusText?.text = "🧠 ИИ сделал ход!"
-                    tapChain(points, 0, 0)
-                }
-            }
-        }, 90L)
     }
 
     // ---------- скрытый режим ----------
@@ -406,6 +433,7 @@ class SolverAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try { Prefs.get(this).unregisterOnSharedPreferenceChangeListener(prefsListener) } catch (_: Exception) {}
         try {
             boardOverlay?.let { windowManager?.removeView(it) }
             controlPanel?.let { windowManager?.removeView(it) }
@@ -420,12 +448,12 @@ class SolverAccessibilityService : AccessibilityService() {
         var solvedCats: List<Pair<Int, Int>> = emptyList()
 
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(220, 34, 197, 94)
+            color = Color.argb(230, 139, 92, 246)
             style = Paint.Style.STROKE
             strokeWidth = 5f
         }
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(130, 34, 197, 94)
+            color = Color.argb(120, 236, 72, 153)
             style = Paint.Style.STROKE
             strokeWidth = 2f
         }
@@ -434,30 +462,38 @@ class SolverAccessibilityService : AccessibilityService() {
             textSize = 44f
         }
         private val markerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 22, 163, 74)
+            color = Color.argb(200, 139, 92, 246)
             style = Paint.Style.FILL
+        }
+        private val markerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(230, 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (isStealthMode) return
-            canvas.drawRect(boardRect, borderPaint)
             val n = currentDisplayGridSize.coerceIn(Vision.MIN_N, Vision.MAX_N)
             val cellW = boardRect.width() / n.toFloat()
             val cellH = boardRect.height() / n.toFloat()
 
-            for (i in 1 until n) {
-                val x = boardRect.left + i * cellW
-                val y = boardRect.top + i * cellH
-                canvas.drawLine(x, boardRect.top, x, boardRect.bottom, gridPaint)
-                canvas.drawLine(boardRect.left, y, boardRect.right, y, gridPaint)
+            if (showGrid) {
+                canvas.drawRoundRect(boardRect, 12f, 12f, borderPaint)
+                for (i in 1 until n) {
+                    val x = boardRect.left + i * cellW
+                    val y = boardRect.top + i * cellH
+                    canvas.drawLine(x, boardRect.top, x, boardRect.bottom, gridPaint)
+                    canvas.drawLine(boardRect.left, y, boardRect.right, y, gridPaint)
+                }
             }
 
             catTextPaint.textSize = (cellW * 0.52f).coerceIn(16f, 60f)
             for ((r, c) in solvedCats) {
                 val cx = boardRect.left + (c + 0.5f) * cellW
                 val cy = boardRect.top + (r + 0.5f) * cellH
-                canvas.drawCircle(cx, cy, cellW * 0.30f, markerBgPaint)
+                canvas.drawCircle(cx, cy, cellW * 0.32f, markerBgPaint)
+                canvas.drawCircle(cx, cy, cellW * 0.32f, markerRingPaint)
                 canvas.drawText("🐱", cx, cy + catTextPaint.textSize * 0.35f, catTextPaint)
             }
         }

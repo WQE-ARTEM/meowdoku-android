@@ -43,6 +43,24 @@ object Vision {
         val lightBg = lum(bg) > 150
         sb.append("bg=#%06X light=%b size=%dx%d\n".format(bg and 0xFFFFFF, lightBg, w, h))
 
+        // главный способ: ищем сами квадратные клетки и по ним восстанавливаем сетку
+        val lat = findLattice(px, w, h)
+        if (lat != null && (forcedN !in MIN_N..MAX_N || forcedN == lat.n)) {
+            val n = lat.n
+            val side = lat.side
+            sb.append("по клеткам: N=$n, %.0f,%.0f сторона %.0f\n".format(lat.left, lat.top, side))
+            val res = tryN(px, w, h, lat.left, lat.top, side, n, bg, lightBg, sb, false)
+            if (res != null) {
+                return Analysis(lat.left, lat.top, lat.left + side, lat.top + side, n, res.first, res.second,
+                    res.third.cats, res.third.ignoredExisting, sb.toString())
+            }
+            val grid = forceRegions(px, w, h, lat.left, lat.top, side, n, bg, lightBg, sb)
+            val existing = detectExisting(px, w, h, lat.left, lat.top, side, n, lightBg, grid)
+            val sol = if (grid != null) MeowSolver.solve(grid, existing) else null
+            return Analysis(lat.left, lat.top, lat.left + side, lat.top + side, n, grid ?: Array(n) { IntArray(n) },
+                existing, sol?.cats, sol?.ignoredExisting ?: false, sb.toString())
+        }
+
         val cands = findBoards(px, w, h, bg)
         val boxes: List<FloatArray> = if (cands.isNotEmpty()) cands
         else listOf(fallback ?: floatArrayOf(w * 0.04f, h * 0.30f, w * 0.96f, h * 0.30f + w * 0.92f))
@@ -109,6 +127,100 @@ object Vision {
             m[n] = (scoreN(g.profX, g.px0, g.left, g.side, n) + scoreN(g.profY, g.py0, g.top, g.side, n)) / 2f
         }
         return m
+    }
+
+    // ---------- поиск по клеткам ----------
+
+    private class Lattice(val left: Float, val top: Float, val side: Float, val n: Int, val count: Int)
+    private class Blob(val cx: Float, val cy: Float, val size: Float)
+    private class Axis(val n: Int, val start: Float, val pitch: Float)
+
+    private fun median(v: List<Float>): Float = v.sorted()[v.size / 2]
+
+    private fun findLattice(px: IntArray, w: Int, h: Int): Lattice? {
+        val sw = w / 2
+        val sh = h / 2
+        val small = IntArray(sw * sh) { px[(it / sw) * 2 * w + (it % sw) * 2] }
+        // разные пороги «однородности»: берём тот, при котором нашлось больше клеток
+        return intArrayOf(18, 30, 44).toList()
+            .mapNotNull { latticeOf(squareBlobs(small, sw, sh, it)) }
+            .maxByOrNull { it.count }
+    }
+
+    /** Однотонные квадратные пятна подходящего размера (координаты — в пикселях снимка). */
+    private fun squareBlobs(a: IntArray, w: Int, h: Int, thr: Int): List<Blob> {
+        val seen = BooleanArray(w * h)
+        val stack = IntArray(w * h)
+        val out = ArrayList<Blob>()
+        for (s in 0 until w * h) {
+            if (seen[s]) continue
+            seen[s] = true
+            var top = 0
+            stack[top++] = s
+            var count = 0
+            var x0 = s % w; var x1 = x0; var y0 = s / w; var y1 = y0
+            while (top > 0) {
+                val i = stack[--top]
+                val x = i % w; val y = i / w
+                val p = a[i]
+                count++
+                x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y)
+                fun visit(j: Int) {
+                    if (!seen[j] && dist(p, a[j]) <= thr) { seen[j] = true; stack[top++] = j }
+                }
+                if (x > 0) visit(i - 1)
+                if (x < w - 1) visit(i + 1)
+                if (y > 0) visit(i - w)
+                if (y < h - 1) visit(i + w)
+            }
+            val bw = x1 - x0 + 1
+            val bh = y1 - y0 + 1
+            if (bw >= w * 0.035f && bw <= w * 0.25f && abs(bw - bh) <= 0.15f * max(bw, bh) && count >= 0.7f * bw * bh) {
+                out.add(Blob((x0 + x1 + 1).toFloat(), (y0 + y1 + 1).toFloat(), (bw + bh).toFloat()))
+            }
+        }
+        return out
+    }
+
+    /** Ровный ряд центров: сколько клеток, где начинается и с каким шагом. */
+    private fun axisOf(values: List<Float>, size: Float): Axis? {
+        val sorted = values.sorted()
+        val groups = ArrayList<ArrayList<Float>>()
+        for (v in sorted) {
+            if (groups.isEmpty() || v - groups.last().last() >= size * 0.4f) groups.add(arrayListOf(v))
+            else groups.last().add(v)
+        }
+        if (groups.size < 3) return null
+        val c = groups.map { median(it) }
+        val d = c.zipWithNext { p, q -> q - p }
+        val base = d.minOf { it }
+        var pitch = median(d.map { it / Math.round(it / base) })
+        val idx = c.map { Math.round((it - c[0]) / pitch) }
+        val mi = idx.sum().toFloat() / idx.size
+        val mc = c.sum() / c.size
+        var num = 0f; var den = 0f
+        for (i in c.indices) { num += (idx[i] - mi) * (c[i] - mc); den += (idx[i] - mi) * (idx[i] - mi) }
+        pitch = num / den
+        val zero = mc - mi * pitch
+        for (i in c.indices) if (abs(c[i] - zero - idx[i] * pitch) > pitch * 0.15f) return null
+        if (pitch < size || pitch > size * 1.6f) return null
+        return Axis(idx.last() + 1, zero - pitch / 2f, pitch)
+    }
+
+    private fun latticeOf(blobs: List<Blob>): Lattice? {
+        var best: List<Blob> = emptyList()
+        for (b in blobs) {
+            val group = blobs.filter { abs(it.size - b.size) <= b.size * 0.08f }
+            if (group.size > best.size) best = group
+        }
+        if (best.size < MIN_N) return null
+        val size = median(best.map { it.size })
+        val x = axisOf(best.map { it.cx }, size) ?: return null
+        val y = axisOf(best.map { it.cy }, size) ?: return null
+        if (x.n != y.n || x.n !in MIN_N..MAX_N || best.size < x.n) return null
+        if (abs(x.pitch - y.pitch) > x.pitch * 0.04f) return null
+        val side = (x.pitch + y.pitch) * x.n / 2f
+        return Lattice(x.start, y.start, side, x.n, best.size)
     }
 
     // ---------- фон и поле ----------
@@ -336,10 +448,12 @@ object Vision {
 
     // ---------- цвета клеток и области ----------
 
-    private val OFFS = arrayOf(
-        floatArrayOf(0.22f, 0.22f), floatArrayOf(0.78f, 0.22f), floatArrayOf(0.22f, 0.78f), floatArrayOf(0.78f, 0.78f),
-        floatArrayOf(0.50f, 0.18f), floatArrayOf(0.50f, 0.82f), floatArrayOf(0.18f, 0.50f), floatArrayOf(0.82f, 0.50f)
-    )
+    // точки замера цвета по кольцу внутри клетки: крестик и фигурка в центре их почти не закрывают
+    private val OFFS: Array<FloatArray> = floatArrayOf(0.17f, 0.30f, 0.50f, 0.70f, 0.83f)
+        .flatMap { q -> listOf(q to 0.17f, q to 0.83f, 0.17f to q, 0.83f to q) }
+        .distinct()
+        .map { floatArrayOf(it.first, it.second) }
+        .toTypedArray()
 
     private fun catLike(p: Int) = red(p) < 85 && grn(p) < 75 && blu(p) < 75
 
